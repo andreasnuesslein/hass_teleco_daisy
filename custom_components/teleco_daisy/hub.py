@@ -2,6 +2,7 @@ import logging
 from datetime import timedelta
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -29,25 +30,30 @@ class TelecoDaisyHub:
         )
 
     async def async_setup(self) -> bool:
+        """Raises ConfigEntryNotReady on cloud errors so HA retries setup."""
         try:
             await self.client.login()
             installations = await self.client.get_account_installation_list()
+        except Exception as err:
+            raise ConfigEntryNotReady(
+                f"Cannot reach Teleco Daisy cloud: {err}"
+            ) from err
 
-            if not installations:
-                _LOGGER.error("No installations found for this account.")
-                return False
+        if not installations:
+            _LOGGER.error("No installations found for this account.")
+            return False
 
+        devices = []
+        try:
             for installation in installations:
                 rooms = await self.client.get_room_list(installation)
-
                 for room in rooms:
-                    self.devices.extend(room.deviceList)
-
-            return True
-
+                    devices.extend(room.deviceList)
         except Exception as err:
-            _LOGGER.error("Failed to connect to Teleco Daisy: %s", err)
-            return False
+            raise ConfigEntryNotReady(f"Cannot load Teleco Daisy rooms: {err}") from err
+
+        self.devices = devices
+        return True
 
     async def async_update_data(self):
         try:
