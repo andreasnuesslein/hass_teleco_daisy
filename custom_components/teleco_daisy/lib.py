@@ -1,10 +1,18 @@
 import asyncio
+import logging
 from typing import Any, Literal
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict
 
 base_url = "https://tmate.telecoautomation.com/"
+
+_LOGGER = logging.getLogger(__name__)
+
+# Every cloud call gets a hard timeout, an expired/invalid session triggers one
+# re-login + retry, and the ack polling loop is bounded instead of recursing.
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=10)
+ACK_MAX_POLLS = 20
 
 
 class DaisyStatus(BaseModel):
@@ -608,6 +616,7 @@ class TelecoDaisy:
         self._close_session = False
 
         self._auth = aiohttp.BasicAuth("teleco", "tmate20")
+        self._login_lock = asyncio.Lock()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -620,34 +629,67 @@ class TelecoDaisy:
         if self._session and self._close_session:
             await self._session.close()
 
+    async def _raw_post(self, url, payload: dict | None) -> dict:
+        session = await self._get_session()
+        async with session.post(
+            base_url + url, json=payload, auth=self._auth, timeout=REQUEST_TIMEOUT
+        ) as req:
+            req.raise_for_status()  # Good practice to raise on 400/500 errors
+            return await req.json(content_type=None)
+
+    async def _ensure_session(self):
+        if self.idSession is None:
+            await self.relogin(None)
+
+    async def relogin(self, stale_session: str | None):
+        """Log in again unless another task already refreshed the session."""
+        async with self._login_lock:
+            if self.idSession is not None and self.idSession != stale_session:
+                return
+            _LOGGER.info("Teleco Daisy: logging in (session expired or missing)")
+            await self.login()
+
     async def _tmate20_post(self, url, json: dict | None = None) -> dict:
+        await self._ensure_session()
         payload = {"idSession": self.idSession}
         if json:
             payload |= json
-
-        session = await self._get_session()
-        async with session.post(base_url + url, json=payload, auth=self._auth) as req:
-            req.raise_for_status()  # Good practice to raise on 400/500 errors
-            return await req.json()
+        return await self._raw_post(url, payload)
 
     async def _post(self, url, json: dict | None = None, unauth=False) -> dict:
         if unauth:
-            _json = json
-        else:
-            _json = {"idSession": self.idSession, "idAccount": self.idAccount}
+            req_json = await self._raw_post(url, json)
+            if req_json.get("codEsito") != "S":
+                raise Exception(req_json)
+            return req_json["valRisultato"]
+
+        await self._ensure_session()
+        for attempt in (1, 2):
+            used_session = self.idSession
+            _json = {"idSession": used_session, "idAccount": self.idAccount}
             if json:
                 _json |= json
-
-        session = await self._get_session()
-        async with session.post(base_url + url, json=_json, auth=self._auth) as req:
-            req.raise_for_status()
-            req_json = await req.json()
-
-        if req_json["codEsito"] != "S":
+            try:
+                req_json = await self._raw_post(url, _json)
+            except aiohttp.ClientResponseError as err:
+                if err.status in (401, 403) and attempt == 1:
+                    await self.relogin(used_session)
+                    continue
+                raise
+            if req_json.get("codEsito") == "S":
+                return req_json["valRisultato"]
+            if attempt == 1:
+                _LOGGER.warning(
+                    "Teleco Daisy: %s rejected (%s), re-logging in",
+                    url,
+                    req_json.get("codErrore") or req_json.get("descErrore"),
+                )
+                await self.relogin(used_session)
+                continue
             raise Exception(req_json)
-        return req_json["valRisultato"]
 
     async def login(self):
+        self.idSession = None
         login = await self._post(
             "teleco/services/account-login",
             {"email": self.email, "pwd": self.password},
@@ -731,16 +773,23 @@ class TelecoDaisy:
         commandsList: list[dict],
         ignore_ack=False,
     ):
+        payload = {
+            "commandsList": commandsList,
+            "idInstallation": installation.instCode,
+            "idScenario": 0,
+            "isScenario": False,
+        }
+        used_session = self.idSession
         res = await self._tmate20_post(
-            "teleco/services/tmate20/feedthecommands/",
-            json={
-                "commandsList": commandsList,
-                "idInstallation": installation.instCode,
-                "idScenario": 0,
-                "isScenario": False,
-            },
+            "teleco/services/tmate20/feedthecommands/", json=payload
         )
-        if res["MessageID"] != "WS-000":
+        if res.get("MessageID") != "WS-000":
+            _LOGGER.warning("Teleco Daisy: command rejected (%s), re-logging in", res)
+            await self.relogin(used_session)
+            res = await self._tmate20_post(
+                "teleco/services/tmate20/feedthecommands/", json=payload
+            )
+        if res.get("MessageID") != "WS-000":
             raise Exception(res)
 
         if ignore_ack:
@@ -749,19 +798,26 @@ class TelecoDaisy:
         return await self._get_ack(installation, res["ActionReference"])
 
     async def _get_ack(self, installation: DaisyInstallation, action_reference: str):
-        res = await self._tmate20_post(
-            "teleco/services/tmate20/getackcommand/",
-            json={
-                "id": action_reference,
-                "idInstallation": installation.instCode,
-                "idSession": self.idSession,
-            },
+        for _ in range(ACK_MAX_POLLS):
+            res = await self._tmate20_post(
+                "teleco/services/tmate20/getackcommand/",
+                json={
+                    "id": action_reference,
+                    "idInstallation": installation.instCode,
+                    "idSession": self.idSession,
+                },
+            )
+            if res.get("MessageID") != "WS-300":
+                raise Exception(f"Unexpected ack response: {res}")
+            if res.get("MessageText") == "RCV":
+                await asyncio.sleep(0.5)
+                continue
+            if res.get("MessageText") == "PROC":
+                return {"success": True}
+            return {"success": False}
+        _LOGGER.warning(
+            "Teleco Daisy: no ack for %s after %s polls",
+            action_reference,
+            ACK_MAX_POLLS,
         )
-        if res["MessageID"] != "WS-300":
-            raise AssertionError()
-        if res["MessageText"] == "RCV":
-            await asyncio.sleep(0.5)
-            return await self._get_ack(installation, action_reference)
-        if res["MessageText"] == "PROC":
-            return {"success": True}
-        return {"success": False}
+        return {"success": None}
